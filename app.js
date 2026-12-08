@@ -4,6 +4,7 @@ const app = document.querySelector('#app');
 const account = document.querySelector('#account');
 const notice = document.querySelector('#notice');
 const config = window.LAB_CONFIG;
+const siteName = '李剑锋课题组仪器预约';
 const labelStatus = { available: '可预约', maintenance: '维护中', unavailable: '停用' };
 const positions = ['博士', '硕士', '博后', '科研助理', '本科生'].map(value => [value, value]);
 const studentFields = [
@@ -116,13 +117,15 @@ function activeInstruments() {
   return instruments.filter(item => !item.archived_at);
 }
 
-function localInput(value) {
+function localInput(value, includeSeconds = false) {
   const parts = new Intl.DateTimeFormat('sv-SE', {
     timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    ...(includeSeconds ? { second: '2-digit' } : {}),
   }).formatToParts(new Date(value));
   const get = type => parts.find(part => part.type === type).value;
-  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}`;
+  const suffix = includeSeconds ? `:${get('second')}` : '';
+  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}${suffix}`;
 }
 
 function dateLabel(value) {
@@ -133,40 +136,49 @@ function canBook(studentId, instrumentId) {
   return permissions.some(row => row.student_id === studentId && row.instrument_id === instrumentId);
 }
 
+function authLayout(heading, content) {
+  return `<section class="auth-layout" aria-labelledby="auth-heading">
+    <div class="auth-brand-panel">
+      <img class="auth-group-image" src="./assets/li-group.jpg" alt="Li Group 李剑锋课题组" width="684" height="307">
+    </div>
+    <div class="auth-content">
+      <img class="auth-university-image" src="./assets/xiamen-university.jpg" alt="厦门大学 Xiamen University" width="757" height="329">
+      <h1 id="auth-heading" tabindex="-1">${heading}</h1>
+      ${content}
+    </div>
+  </section>`;
+}
+
 function loginForm() {
   const signup = authView === 'signup';
   const reset = authView === 'reset';
   const heading = signup ? '学生注册' : reset ? '找回密码' : '登录仪器预约系统';
   const submit = signup ? '注册' : reset ? '发送重置邮件' : '登录';
   account.innerHTML = '';
-  app.innerHTML = `<section class="panel auth">
-    <h1>${heading}</h1>
-    ${signup ? '<p class="subtle">填写组内资料。老师核对身份后会为你开通指定仪器的预约权限。</p>' : ''}
+  app.innerHTML = authLayout(heading, `
+    ${signup ? '<p class="auth-description">老师核对身份后会为你开通指定仪器的预约权限。预约后，你的姓名、联系电话和隶属小组会显示在预约日历上，所有已登录的学生和管理员都可以查看。</p>' : ''}
     <form data-form="${authView}">
       <div class="fields">
         <label>邮箱 *<input name="email" type="email" autocomplete="email" required></label>
         ${reset ? '' : `<label>密码 *<input name="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" ${signup ? 'minlength="8"' : ''} required></label>`}
         ${signup ? studentFields.map(definition => field(definition)).join('') : ''}
       </div>
-      <div class="actions">
-        <button class="primary">${submit}</button>
+      <button class="primary auth-submit">${submit}</button>
+      <p class="form-error" role="alert" hidden></p>
+      <div class="auth-links">
         ${authView !== 'login' ? button('返回登录', 'login') : button('学生注册', 'signup') + button('忘记密码', 'reset')}
       </div>
-      <p class="form-error" role="alert" hidden></p>
-    </form>
-  </section>`;
+    </form>`);
 }
 
 function passwordForm() {
   account.innerHTML = button('退出', 'logout');
-  app.innerHTML = `<section class="panel auth">
-    <h1>设置新密码</h1>
+  app.innerHTML = authLayout('设置新密码', `
     <form data-form="password">
       <div class="fields"><label>新密码 *<input name="password" required type="password" minlength="8" autocomplete="new-password"></label></div>
-      <button class="primary">保存密码</button>
+      <button class="primary auth-submit">保存密码</button>
       <p class="form-error" role="alert" hidden></p>
-    </form>
-  </section>`;
+    </form>`);
 }
 
 function facts(items) {
@@ -174,25 +186,74 @@ function facts(items) {
     `<dt>${label}</dt><dd>${escape(value)}</dd>`).join('')}</dl>`;
 }
 
-function instrumentView() {
-  const cards = activeInstruments().map(item => {
-    const allowed = canBook(profile.id, item.id);
-    const state = item.status === 'available' ? '' : 'muted';
-    return `<article class="card">
-      <h2>${escape(item.name)}</h2><span class="pill ${state}">${labelStatus[item.status]}</span>
-      ${facts([['型号', item.model], ['地点', item.location], ['小组', item.group_name],
-        ['管理员', item.manager], ['联系电话', item.phone], ['备注', item.notes]])}
-      <div class="actions">${admin()
-        ? button('编辑仪器', 'instrument', item.id) + button('删除仪器', 'archive', item.id, 'danger')
-        : item.status === 'available' && allowed
-          ? button('预约', 'new-booking', item.id, 'primary')
-          : `<small>${allowed ? '当前无法预约' : '尚未获得预约权限'}</small>`}
-        ${button('查看占用', 'schedule', item.id)}
-      </div>
-    </article>`;
+const directoryColumns = [
+  ['number', '序号'], ['name', '仪器名称'], ['model', '规格型号'], ['location', '存放地点'],
+  ['group_name', '隶属小组'], ['manager', '管理员'], ['phone', '联系电话'],
+  ['status', '当前状态'], ['notes', '其他备注'],
+];
+const directoryCollator = new Intl.Collator('zh-Hans-CN-u-co-pinyin', { numeric: true, sensitivity: 'base' });
+let directorySort = { key: 'number', ascending: true };
+
+function instrumentTable() {
+  const active = activeInstruments();
+  if (!active.length) return '<p class="panel">暂无仪器。</p>';
+  const { key, ascending } = directorySort;
+  const rows = active.map((item, index) => ({ item, number: index + 1 }));
+  if (key === 'number') {
+    if (!ascending) rows.reverse();
+  } else {
+    const value = row => key === 'status' ? labelStatus[row.item.status] : row.item[key];
+    rows.sort((left, right) => {
+      const a = value(left);
+      const b = value(right);
+      if (!a || !b) return Number(!a) - Number(!b) || left.number - right.number;
+      const order = directoryCollator.compare(a, b);
+      return (ascending ? order : -order) || left.number - right.number;
+    });
+  }
+  const headings = directoryColumns.map(([column, label]) => {
+    const current = column === key;
+    const indicator = current ? (ascending ? '↑' : '↓') : '↕';
+    const sort = current ? ` aria-sort="${ascending ? 'ascending' : 'descending'}"` : '';
+    return `<th scope="col"${sort}><button type="button" data-action="sort-instruments" data-id="${column}">
+      ${label} <span aria-hidden="true">${indicator}</span>
+    </button></th>`;
   }).join('');
+  const body = rows.map(({ item, number }) => {
+    const allowed = canBook(profile.id, item.id);
+    const available = item.status === 'available';
+    const actions = admin()
+      ? button('编辑', 'instrument', item.id) + button('删除', 'archive', item.id, 'danger')
+      : (available && allowed ? button('预约', 'new-booking', item.id, 'primary')
+        : `<small>${allowed ? '当前不可预约' : '未获预约权限'}</small>`);
+    const cells = directoryColumns.map(([column]) => {
+      if (column === 'number') return `<td>${number}</td>`;
+      if (column === 'name') return `<th scope="row">${escape(item.name)}</th>`;
+      if (column === 'status') return `<td><span class="pill ${available ? '' : 'muted'}">${labelStatus[item.status]}</span></td>`;
+      return `<td${column === 'notes' ? ' class="directory-notes"' : ''}>${escape(item[column] || '—')}</td>`;
+    }).join('');
+    return `<tr>${cells}<td><div class="directory-actions">${actions}${button('日程', 'schedule', item.id)}</div></td></tr>`;
+  }).join('');
+  return `<div class="directory-scroll" tabindex="0" role="region" aria-label="仪器详细列表">
+    <table class="instrument-table" aria-label="仪器详细列表">
+      <thead><tr>${headings}<th scope="col">操作</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table>
+  </div>`;
+}
+
+function instrumentView() {
   return `${admin() ? `<div class="actions">${button('录入仪器', 'instrument', '', 'primary')}</div>` : ''}
-    ${cards ? `<div class="grid">${cards}</div>` : '<p class="panel">暂无仪器。</p>'}`;
+    <div id="instrument-directory">${instrumentTable()}</div>`;
+}
+
+function sortInstruments(key) {
+  const directory = document.querySelector('#instrument-directory');
+  const left = directory.querySelector('.directory-scroll').scrollLeft;
+  directorySort = { key, ascending: key !== directorySort.key || !directorySort.ascending };
+  directory.innerHTML = instrumentTable();
+  directory.querySelector('.directory-scroll').scrollLeft = left;
+  directory.querySelector(`[data-id="${key}"]`).focus({ preventScroll: true });
 }
 
 function bookingView() {
@@ -250,6 +311,13 @@ function dashboard() {
   renderEditor();
 }
 
+function bookingInstrumentDetails(item) {
+  return [
+    ['规格型号', item.model], ['存放地点', item.location], ['隶属小组', item.group_name],
+    ['管理员', item.manager], ['联系电话', item.phone],
+  ].map(([label, value]) => [label, value || '未填写']);
+}
+
 function renderEditor(focus = false) {
   const container = document.querySelector('#editor');
   if (!container) return;
@@ -278,56 +346,327 @@ function renderEditor(focus = false) {
     const selected = editor.instrument || booking?.instrument_id || '';
     const ownerId = booking?.student_id || profile.id;
     const machines = activeInstruments().filter(item => item.status === 'available' && canBook(ownerId, item.id));
-    title = editing ? (booking ? '修改预约' : '预约仪器') : '查看占用';
+    title = booking ? '修改预约' : '预约仪器';
     if (editing) {
       content = `<label class="full">仪器 *<select name="instrument" required>
-        ${options([['', '请选择仪器'], ...machines.map(item => [item.id, item.name])], selected)}
+        ${options([['', '请选择仪器'], ...machines.map(item => {
+          const details = bookingInstrumentDetails(item).map(([label, value]) => `${label}：${value}`);
+          return [item.id, [item.name, ...details].join(' ｜ ')];
+        })], selected)}
       </select></label>
-      <label>开始时间 *<input name="start" type="datetime-local" required value="${booking ? localInput(booking.starts_at) : ''}"></label>
-      <label>结束时间 *<input name="end" type="datetime-local" required value="${booking ? localInput(booking.ends_at) : ''}"></label>
-      <div class="schedule full-field"><p>选择开始时间后可查看当天占用。</p></div>`;
+      <div class="full-field" data-instrument-details hidden></div>
+      ${calendarMarkup(true)}
+      <fieldset class="booking-times full-field">
+        <legend>确认预约时间</legend>
+        <div class="booking-time-fields">
+          <label>开始时间 *<input name="start" type="datetime-local" min="1900-01-01T00:00" max="9998-12-31T23:59" required value="${booking ? localInput(booking.starts_at) : ''}"></label>
+          <label>结束时间 *<input name="end" type="datetime-local" min="1900-01-01T00:00" max="9998-12-31T23:59" required value="${booking ? localInput(booking.ends_at) : ''}"></label>
+        </div>
+        <p class="subtle" data-selection role="status">可点选上方时段，也可直接输入时间。</p>
+      </fieldset>`;
     } else {
-      const machine = instruments.find(row => row.id === selected);
-      title = `占用时段 · ${escape(machine.name)}`;
-      content = `<label>查看日期<input name="day" type="date" required value="${localInput(Date.now()).slice(0, 10)}"></label>
-      <div class="schedule full-field"><p>正在读取…</p></div>`;
+      title = '查看日程';
+      content = calendarMarkup(false);
     }
   }
+  const submitLabel = { booking: editor.id ? '保存修改' : '确认预约', instrument: '保存', permission: '保存' };
   container.innerHTML = `<section class="panel edit"><h2 tabindex="-1">${title}</h2>
     <form data-form="${editor.kind}">
       <div class="fields">${content}</div>
-      <div class="actions">${editor.kind === 'schedule' ? '' : '<button class="primary">保存</button>'}
+      <div class="actions">${editor.kind === 'schedule' ? '' : `<button class="primary">${submitLabel[editor.kind]}</button>`}
         ${button('关闭', 'close-editor')}</div>
       <p class="form-error" role="alert" hidden></p>
     </form></section>`;
   if (focus) container.querySelector('h2').focus();
   const form = container.querySelector('form');
-  if (['schedule', 'booking'].includes(editor.kind)) updateSchedule(form);
+  if (['schedule', 'booking'].includes(editor.kind)) {
+    const original = editor.id && editor.kind === 'booking' ? bookings.find(row => row.id === editor.id) : null;
+    initializeCalendar(form, editor.instrument, original);
+  }
 }
 
-const scheduleRequests = new WeakMap();
-async function updateSchedule(form) {
-  const box = form.querySelector('.schedule');
-  const fields = new FormData(form);
-  const id = editor.kind === 'schedule' ? editor.instrument : fields.get('instrument');
-  const day = fields.get('day') || fields.get('start')?.slice(0, 10);
-  const request = Symbol();
-  scheduleRequests.set(form, request);
-  if (!day || !id) {
-    box.innerHTML = '<p>请选择仪器和日期查看占用。</p>';
+function calendarMarkup(editable) {
+  return `<section class="booking-calendar full-field" aria-labelledby="calendar-instrument-name">
+    <div class="calendar-toolbar">
+      <div><h3 id="calendar-instrument-name"></h3><p class="calendar-week-label" data-week-label></p></div>
+      <div class="calendar-navigation">
+        <button type="button" data-calendar="previous">上周</button>
+        <button type="button" data-calendar="today">今天</button>
+        <button type="button" data-calendar="next">下周</button>
+        <input name="calendar_date" type="date" min="1900-01-01" max="9998-12-31" aria-label="跳到指定日期">
+      </div>
+    </div>
+    <div class="calendar-days" data-week-days role="group" aria-label="选择日期"></div>
+    <div class="calendar-detail">
+      <div class="hour-heading">
+        <h3 data-day-heading></h3>
+        <div class="calendar-navigation">
+          ${editable ? '<button type="button" data-calendar="clear">清除所选</button>' : ''}
+          <button type="button" data-calendar="reload">刷新</button>
+        </div>
+      </div>
+      ${editable ? '<p class="hour-help">点一个空白格选 1 小时，可再点另一格或拖选连续时段。</p>' : ''}
+      <p class="hour-message" data-hour-message role="status" hidden></p>
+      <div class="hour-grid" data-hours role="group" aria-label="全天 24 小时时段"></div>
+    </div>
+  </section>`;
+}
+
+const calendars = new WeakMap();
+const weekNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const hoursOfDay = Array.from({ length: 24 }, (_, hour) => hour);
+let hourDrag = null;
+
+function shiftDay(day, offset) {
+  const date = new Date(day + 'T00:00:00Z');
+  date.setUTCDate(date.getUTCDate() + offset);
+  return date.toISOString().slice(0, 10);
+}
+
+function firstDayOfWeek(day) {
+  const offset = (new Date(day + 'T00:00:00Z').getUTCDay() + 6) % 7;
+  return shiftDay(day, -offset);
+}
+
+function hourLabel(hour) {
+  return String(hour).padStart(2, '0') + ':00';
+}
+
+function hourBoundary(day, hour) {
+  return hour === 24 ? `${shiftDay(day, 1)}T00:00` : `${day}T${hourLabel(hour)}`;
+}
+
+function initializeCalendar(form, instrument, original) {
+  const day = form.elements.start?.value.slice(0, 10) || localInput(Date.now()).slice(0, 10);
+  calendars.set(form, { day, instrument, original, week: null, anchor: null, slots: [], suppressClick: false });
+  loadCalendar(form);
+  renderSelection(form);
+}
+
+async function loadCalendar(form, force = false) {
+  const state = calendars.get(form);
+  const instrument = form.elements.instrument?.value ?? state.instrument;
+  if (state.week?.instrument !== instrument) {
+    const item = instruments.find(row => row.id === instrument);
+    form.querySelector('#calendar-instrument-name').textContent = item?.name || '请选择仪器';
+    const details = form.querySelector('[data-instrument-details]');
+    if (details) {
+      details.hidden = !item;
+      details.innerHTML = item ? facts(bookingInstrumentDetails(item)) : '';
+    }
+  }
+  const first = firstDayOfWeek(state.day);
+  if (!force && state.week?.instrument === instrument && state.week.first === first) {
+    renderCalendar(form);
     return;
   }
-  box.innerHTML = '<p>正在读取占用时段…</p>';
+  const week = { instrument, first, days: weekNames.map((_, index) => shiftDay(first, index)), times: null, error: '' };
+  state.week = week;
+  state.anchor = null;
+  renderCalendar(form);
+  if (!instrument) return;
+
   try {
-    const rows = await rpc('lab_busy_times', { p_instrument: id, p_day: day });
-    if (scheduleRequests.get(form) !== request) return;
-    box.innerHTML = rows.length
-      ? `<p>${escape(day)} 的占用时段</p><ul>${rows.map(row => `<li>${dateLabel(row.starts_at)} 至 ${dateLabel(row.ends_at)}</li>`).join('')}</ul>`
-      : `<p>${escape(day)} 暂无占用。</p>`;
+    const rows = await rpc('lab_calendar_week', { p_instrument: instrument, p_week_start: first });
+    week.times = rows.map(row => {
+      const original = state.original;
+      const isOriginal = original?.instrument_id === instrument &&
+        Date.parse(original.starts_at) === Date.parse(row.starts_at) &&
+        Date.parse(original.ends_at) === Date.parse(row.ends_at);
+      return { start: localInput(row.starts_at, true), end: localInput(row.ends_at, true), isOriginal, contact: row.contact };
+    });
   } catch (error) {
-    if (scheduleRequests.get(form) === request) box.textContent = readableError(error);
+    week.error = error.code === 'PGRST202' || error.code === '42883'
+      ? '日历查询尚未启用，请联系管理员运行日历更新脚本。' : readableError(error);
   }
+  if (form.isConnected && state.week === week) renderCalendar(form);
 }
+
+function updateHourMessage(form, message = '', error = false) {
+  const status = form.querySelector('[data-hour-message]');
+  status.hidden = !message;
+  status.textContent = message;
+  status.classList.toggle('error', error);
+}
+
+function renderCalendar(form) {
+  const { day, week } = calendars.get(form);
+  const today = localInput(Date.now()).slice(0, 10);
+  const dayButtons = form.querySelector('[data-week-days]');
+  const focusedDay = dayButtons.contains(document.activeElement) ? document.activeElement.dataset.day : '';
+  form.elements.calendar_date.value = day;
+  form.querySelector('[data-week-label]').textContent = `${week.first} 至 ${week.days[6]}`;
+  dayButtons.innerHTML = week.days.map((date, index) => {
+    const count = week.times?.filter(time => time.end > hourBoundary(date, 0) + ':00' && time.start < hourBoundary(date, 24) + ':00').length;
+    const status = !week.instrument ? '—' : week.error ? '未读取' :
+      count === undefined ? '读取中' : count ? `${count} 段占用` : '无占用';
+    return `<button type="button" class="calendar-day" data-calendar="day" data-day="${date}"
+      aria-pressed="${date === day}" ${date === today ? 'aria-current="date"' : ''}>
+      <span class="calendar-day-name">${weekNames[index]}${date === today ? ' · 今天' : ''}</span>
+      <strong>${date.slice(5).replace('-', '/')}</strong><small>${status}</small>
+    </button>`;
+  }).join('');
+  if (focusedDay) dayButtons.querySelector(`[data-day="${focusedDay}"]`)?.focus({ preventScroll: true });
+  form.querySelector('[data-day-heading]').textContent = `${day.slice(5).replace('-', '月')}日 · 全天时段`;
+  const message = !week.instrument ? '请选择仪器。' : week.error ||
+    (!week.times ? '正在读取时段…' : '');
+  updateHourMessage(form, message, Boolean(week.error));
+  renderHours(form);
+}
+
+function contactMarkup(time, slot) {
+  const displayTime = value => value.endsWith(':00') ? value.slice(11, 16) : value.slice(11);
+  const from = time.start > slot.start + ':00' ? displayTime(time.start) : hourLabel(slot.hour);
+  const to = time.end < slot.end + ':00' ? displayTime(time.end) : hourLabel(slot.hour + 1);
+  const details = time.contact;
+  return `<span class="hour-reservation">
+    <span class="hour-reservation-time">${from}–${to}${time.isOriginal ? ' · 原预约' : ''}</span>
+    ${details ? `<strong class="hour-name">${escape(details.name)}</strong>
+      <span class="hour-contact">电话 ${escape(details.phone)}</span>
+      <span class="hour-group">小组 ${escape(details.group)}</span>`
+      : '<span>已预约</span>'}
+  </span>`;
+}
+
+function renderHours(form) {
+  const state = calendars.get(form);
+  const { day, week } = state;
+  const grid = form.querySelector('[data-hours]');
+  const focused = grid.contains(document.activeElement) ? document.activeElement.dataset.hour : undefined;
+  const now = localInput(Date.now());
+  const editable = form.dataset.form === 'booking';
+  const startInput = form.elements.start?.value;
+  const endInput = form.elements.end?.value;
+  state.slots = hoursOfDay.map(hour => {
+    const start = hourBoundary(day, hour);
+    const end = hourBoundary(day, hour + 1);
+    const reservations = week.times?.filter(time => time.start < end + ':00' && time.end > start + ':00') || [];
+    const selectable = editable && Boolean(week.times) && start > now && reservations.every(time => time.isOriginal);
+    const selected = selectable && start >= startInput && end <= endInput;
+    return { hour, start, end, reservations, selectable, selected };
+  });
+  grid.innerHTML = state.slots.map(slot => {
+    const range = `${hourLabel(slot.hour)}–${hourLabel(slot.hour + 1)}`;
+    const busy = slot.reservations.length > 0;
+    const type = busy ? 'hour-booked' : slot.start <= now || !week.times ? 'hour-inactive' : 'hour-open';
+    const className = `hour-cell ${type}`;
+    const rangeMarkup = `<span class="hour-range">${range}</span>`;
+    const reservations = slot.reservations.map(time => contactMarkup(time, slot)).join('');
+    if (slot.selectable) return `<button type="button" class="${className}" data-calendar="hour" data-hour="${slot.hour}"
+      aria-pressed="${slot.selected}" ${busy ? '' : `aria-label="${range}，可预约"`}>${rangeMarkup}${reservations}</button>`;
+    return `<div class="${className}" data-hour="${slot.hour}">${rangeMarkup}${reservations}</div>`;
+  }).join('');
+  if (focused !== undefined) grid.querySelector(`button[data-hour="${focused}"]`)?.focus({ preventScroll: true });
+}
+
+function renderSelection(form) {
+  const summary = form.querySelector('[data-selection]');
+  if (!summary) return;
+  const start = form.elements.start.value;
+  const end = form.elements.end.value;
+  if (!start || !end) {
+    summary.textContent = '可点选上方时段，也可直接输入时间。';
+    return;
+  }
+  summary.textContent = end > start
+    ? `已选 ${start.replace('T', ' ')} 至 ${end.replace('T', ' ')}`
+    : '结束时间须晚于开始时间。';
+}
+
+function hourRange(state, from, to) {
+  return state.slots.slice(Math.min(from, to), Math.max(from, to) + 1);
+}
+
+function selectHourRange(form, from, to) {
+  const state = calendars.get(form);
+  const range = hourRange(state, from, to);
+  if (!range.length || range.some(slot => !slot.selectable)) {
+    updateHourMessage(form, '所选区域包含已占用或已过的时段，请选一段连续的空白格。', true);
+    return false;
+  }
+  form.elements.start.value = range[0].start;
+  form.elements.end.value = range.at(-1).end;
+  form.querySelector('.form-error').hidden = true;
+  updateHourMessage(form);
+  renderSelection(form);
+  renderHours(form);
+  return true;
+}
+
+app.addEventListener('click', event => {
+  const target = event.target.closest('button[data-calendar]');
+  if (!target || pendingAction) return;
+  const { calendar, day, hour } = target.dataset;
+  const form = target.form;
+  const state = calendars.get(form);
+
+  if (calendar === 'hour') {
+    if (state.suppressClick) return;
+    const current = Number(hour);
+    const anchor = state.anchor;
+    if (selectHourRange(form, anchor ?? current, current)) state.anchor = anchor === null ? current : null;
+    return;
+  }
+  if (calendar === 'clear') {
+    state.anchor = null;
+    form.elements.start.value = '';
+    form.elements.end.value = '';
+    updateHourMessage(form);
+    renderSelection(form);
+    renderHours(form);
+    return;
+  }
+  state.anchor = null;
+  if (calendar === 'today') state.day = localInput(Date.now()).slice(0, 10);
+  if (calendar === 'day') state.day = day;
+  if (calendar === 'previous' || calendar === 'next') {
+    state.day = shiftDay(state.day, calendar === 'previous' ? -7 : 7);
+  }
+  loadCalendar(form, calendar === 'reload');
+});
+
+app.addEventListener('pointerdown', event => {
+  const target = event.target.closest('button[data-calendar="hour"]');
+  if (!target || pendingAction || event.button !== 0 || event.pointerType === 'touch') return;
+  const hour = Number(target.dataset.hour);
+  hourDrag = { id: event.pointerId, form: target.form, start: hour, end: hour, moved: false };
+});
+
+document.addEventListener('pointermove', event => {
+  if (!hourDrag || hourDrag.id !== event.pointerId || !hourDrag.form.isConnected) return;
+  const cell = document.elementFromPoint(event.clientX, event.clientY)?.closest('[data-hour]');
+  if (!cell || !hourDrag.form.contains(cell)) return;
+  const end = Number(cell.dataset.hour);
+  if (end === hourDrag.end) return;
+  hourDrag.end = end;
+  hourDrag.moved = true;
+  const state = calendars.get(hourDrag.form);
+  const range = hourRange(state, hourDrag.start, end);
+  const valid = range.every(slot => slot.selectable);
+  for (const node of hourDrag.form.querySelectorAll('[data-hour]')) {
+    const active = range.some(slot => slot.hour === Number(node.dataset.hour));
+    node.classList.toggle('hour-preview', active && valid);
+    node.classList.toggle('hour-invalid', active && !valid);
+  }
+});
+
+function finishHourDrag(event) {
+  if (!hourDrag || hourDrag.id !== event.pointerId) return;
+  const drag = hourDrag;
+  hourDrag = null;
+  if (!drag.moved || !drag.form.isConnected) return;
+  const state = calendars.get(drag.form);
+  for (const node of drag.form.querySelectorAll('.hour-preview, .hour-invalid')) {
+    node.classList.remove('hour-preview', 'hour-invalid');
+  }
+  if (event.type === 'pointercancel') return;
+  state.suppressClick = true;
+  if (selectHourRange(drag.form, drag.start, drag.end)) state.anchor = null;
+  setTimeout(() => { state.suppressClick = false; }, 0);
+}
+
+document.addEventListener('pointerup', finishHourDrag);
+document.addEventListener('pointercancel', finishHourDrag);
 
 async function refresh() {
   const version = ++dataGeneration;
@@ -336,7 +675,7 @@ async function refresh() {
     rpc('lab_timezone'),
   ]);
   if (version !== dataGeneration || !profile || recovery) return;
-  instruments = machines.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN'));
+  instruments = machines.sort((left, right) => directoryCollator.compare(left.name, right.name) || left.id.localeCompare(right.id));
   bookings = reservations.sort((left, right) => Date.parse(right.starts_at) - Date.parse(left.starts_at));
   permissions = grants;
   students = people.filter(item => item.role === 'student').sort((left, right) => left.student_number.localeCompare(right.student_number));
@@ -419,10 +758,15 @@ document.addEventListener('click', async event => {
   if (['login', 'signup', 'reset'].includes(action)) {
     authView = action;
     loginForm();
+    document.querySelector('#auth-heading').focus();
     return;
   }
   if (['archive', 'delete-student', 'cancel-booking'].includes(action)) {
     confirmation(action, id);
+    return;
+  }
+  if (action === 'sort-instruments') {
+    sortInstruments(id);
     return;
   }
   if (action === 'tab') {
@@ -487,8 +831,15 @@ app.addEventListener('change', event => {
     dashboard();
     return;
   }
-  const form = event.target.form;
-  if (form && ['schedule', 'booking'].includes(form.dataset.form)) updateSchedule(form);
+  const input = event.target;
+  const form = input.form;
+  const calendar = calendars.get(form);
+  if (!calendar) return;
+  calendar.anchor = null;
+  if (input.name === 'calendar_date' && input.value && input.validity.valid) calendar.day = input.value;
+  if (input.name === 'start' && input.value && input.validity.valid) calendar.day = input.value.slice(0, 10);
+  loadCalendar(form);
+  renderSelection(form);
 });
 
 app.addEventListener('submit', async event => {
@@ -538,16 +889,23 @@ app.addEventListener('submit', async event => {
       } else if (kind === 'permission') {
         await rpc('lab_set_permission', { p_student: editor.id, p_instrument: values.instrument, p_allow: values.allow === 'yes' });
       } else {
+        if (values.end <= values.start) throw new Error('结束时间须晚于开始时间。');
         await rpc('lab_save_booking', {
           p_booking: editor.id || null, p_instrument: values.instrument, p_start: values.start, p_end: values.end,
         });
+        if (!editor.id) {
+          tab = 'bookings';
+          filter = 'upcoming';
+        }
       }
       await afterSave({ instrument: '仪器已保存。', permission: '预约权限已更新。', booking: '预约已保存。' }[kind]);
     }
   } catch (error) {
     if (form.isConnected) {
-      errorBox.textContent = readableError(error);
+      const message = readableError(error);
+      errorBox.textContent = message;
       errorBox.hidden = false;
+      if (kind === 'booking' && message.includes('已被占用')) loadCalendar(form, true);
     } else display(readableError(error), true);
   } finally {
     submit.disabled = false;
@@ -557,9 +915,8 @@ app.addEventListener('submit', async event => {
 
 function start() {
   app.removeAttribute('aria-busy');
-  const name = config?.siteName || '课题组仪器预约';
-  document.title = name;
-  document.querySelector('#brand').textContent = name;
+  document.title = siteName;
+  document.querySelector('#brand').textContent = siteName;
   if (!config?.projectUrl?.startsWith('https://') || config.projectUrl.includes('YOUR_PROJECT_REF')
     || !config?.publishableKey?.startsWith('sb_publishable_') || config.publishableKey.includes('REPLACE_ME')) {
     app.innerHTML = '<section class="panel auth"><h1>连接 Supabase</h1><p>按部署说明填写 config.js 中的 Project URL 和 Publishable key 后，刷新网页。</p></section>';
