@@ -256,6 +256,18 @@ function sortInstruments(key) {
   directory.querySelector(`[data-id="${key}"]`).focus({ preventScroll: true });
 }
 
+function canManageBooking(booking, now = Date.now()) {
+  if (!booking || booking.cancelled_at) return false;
+  return admin() || (booking.student_id === profile?.id && Date.parse(booking.starts_at) > now);
+}
+
+function bookingActions(booking, className = 'actions') {
+  return `<div class="${className}">
+    ${booking.student_id ? button('修改', 'edit-booking', booking.id) : ''}
+    ${button('取消预约', 'cancel-booking', booking.id, 'danger')}
+  </div>`;
+}
+
 function bookingView() {
   const now = Date.now();
   const selected = bookings.filter(item => {
@@ -266,15 +278,12 @@ function bookingView() {
   const rows = selected.map(item => {
     const machine = instruments.find(row => row.id === item.instrument_id);
     const student = students.find(row => row.id === item.student_id);
-    const canChange = !item.cancelled_at && (admin() || Date.parse(item.starts_at) > now);
+    const canChange = canManageBooking(item, now);
     return `<article class="card list-row">
       <div><h3>${escape(machine?.name || '已删除的仪器')}${machine?.archived_at ? '（已下架）' : ''}</h3>
       ${admin() ? `<p>${escape(student ? `${student.full_name} · ${student.student_number}` : '已删除的学生')}</p>` : ''}
       <p class="subtle">${dateLabel(item.starts_at)} 至 ${dateLabel(item.ends_at)}</p></div>
-      ${canChange ? `<div class="actions">
-        ${item.student_id ? button('修改', 'edit-booking', item.id) : ''}
-        ${button('取消预约', 'cancel-booking', item.id, 'danger')}
-      </div>` : ''}
+      ${canChange ? bookingActions(item) : ''}
     </article>`;
   }).join('');
   return `<div class="section-head">
@@ -342,7 +351,7 @@ function renderEditor(focus = false) {
       <label>操作<select name="allow" required>${options([['', '请选择'], ['yes', '开通'], ['no', '撤销']], '')}</select></label>`;
   } else {
     const editing = editor.kind === 'booking';
-    const booking = editor.id && bookings.find(row => row.id === editor.id);
+    const booking = editor.booking;
     const selected = editor.instrument || booking?.instrument_id || '';
     const ownerId = booking?.student_id || profile.id;
     const machines = activeInstruments().filter(item => item.status === 'available' && canBook(ownerId, item.id));
@@ -374,14 +383,13 @@ function renderEditor(focus = false) {
     <form data-form="${editor.kind}">
       <div class="fields">${content}</div>
       <div class="actions">${editor.kind === 'schedule' ? '' : `<button class="primary">${submitLabel[editor.kind]}</button>`}
-        ${button('关闭', 'close-editor')}</div>
+        ${button(editor.returnTo ? '返回日程' : '关闭', 'close-editor')}</div>
       <p class="form-error" role="alert" hidden></p>
     </form></section>`;
   if (focus) container.querySelector('h2').focus();
   const form = container.querySelector('form');
   if (['schedule', 'booking'].includes(editor.kind)) {
-    const original = editor.id && editor.kind === 'booking' ? bookings.find(row => row.id === editor.id) : null;
-    initializeCalendar(form, editor.instrument, original);
+    initializeCalendar(form, editor.instrument, editor.booking, editor.day);
   }
 }
 
@@ -436,8 +444,8 @@ function hourBoundary(day, hour) {
   return hour === 24 ? `${shiftDay(day, 1)}T00:00` : `${day}T${hourLabel(hour)}`;
 }
 
-function initializeCalendar(form, instrument, original) {
-  const day = form.elements.start?.value.slice(0, 10) || localInput(Date.now()).slice(0, 10);
+function initializeCalendar(form, instrument, original, initialDay) {
+  const day = initialDay || form.elements.start?.value.slice(0, 10) || localInput(Date.now()).slice(0, 10);
   calendars.set(form, { day, instrument, original, week: null, anchor: null, slots: [], suppressClick: false });
   loadCalendar(form);
   renderSelection(form);
@@ -469,11 +477,25 @@ async function loadCalendar(form, force = false) {
   try {
     const rows = await rpc('lab_calendar_week', { p_instrument: instrument, p_week_start: first });
     week.times = rows.map(row => {
+      const booking = row.manageable_booking ? {
+        ...row.manageable_booking,
+        instrument_id: instrument,
+        starts_at: row.starts_at,
+        ends_at: row.ends_at,
+      } : null;
       const original = state.original;
-      const isOriginal = original?.instrument_id === instrument &&
+      const isOriginal = booking ? booking.id === original?.id : (
+        original?.instrument_id === instrument &&
         Date.parse(original.starts_at) === Date.parse(row.starts_at) &&
-        Date.parse(original.ends_at) === Date.parse(row.ends_at);
-      return { start: localInput(row.starts_at, true), end: localInput(row.ends_at, true), isOriginal, contact: row.contact };
+        Date.parse(original.ends_at) === Date.parse(row.ends_at)
+      );
+      return {
+        start: localInput(row.starts_at, true),
+        end: localInput(row.ends_at, true),
+        isOriginal,
+        contact: row.contact,
+        booking,
+      };
     });
   } catch (error) {
     week.error = error.code === 'PGRST202' || error.code === '42883'
@@ -514,7 +536,7 @@ function renderCalendar(form) {
   renderHours(form);
 }
 
-function contactMarkup(time, slot) {
+function calendarReservationMarkup(time, slot) {
   const displayTime = value => value.endsWith(':00') ? value.slice(11, 16) : value.slice(11);
   const from = time.start > slot.start + ':00' ? displayTime(time.start) : hourLabel(slot.hour);
   const to = time.end < slot.end + ':00' ? displayTime(time.end) : hourLabel(slot.hour + 1);
@@ -551,7 +573,12 @@ function renderHours(form) {
     const type = busy ? 'hour-booked' : slot.start <= now || !week.times ? 'hour-inactive' : 'hour-open';
     const className = `hour-cell ${type}`;
     const rangeMarkup = `<span class="hour-range">${range}</span>`;
-    const reservations = slot.reservations.map(time => contactMarkup(time, slot)).join('');
+    const reservations = slot.reservations.map(time => {
+      const firstSlot = slot.hour === 0 || time.start >= slot.start + ':00';
+      const canAct = firstSlot && !time.isOriginal && canManageBooking(time.booking);
+      return calendarReservationMarkup(time, slot) +
+        (canAct ? bookingActions(time.booking, 'hour-booking-actions') : '');
+    }).join('');
     if (slot.selectable) return `<button type="button" class="${className}" data-calendar="hour" data-hour="${slot.hour}"
       aria-pressed="${slot.selected}" ${busy ? '' : `aria-label="${range}，可预约"`}>${rangeMarkup}${reservations}</button>`;
     return `<div class="${className}" data-hour="${slot.hour}">${rangeMarkup}${reservations}</div>`;
@@ -683,13 +710,15 @@ async function refresh() {
   dashboard();
 }
 
-async function afterSave(message) {
-  editor = null;
-  renderEditor();
+async function afterSave(message, nextEditor = null) {
+  editor = nextEditor;
+  if (!editor) renderEditor();
   try {
     await refresh();
+    if (nextEditor && editor === nextEditor) document.querySelector('#editor h2')?.focus({ preventScroll: true });
     display(message);
   } catch (error) {
+    if (nextEditor && editor === nextEditor) renderEditor();
     display(`${message}列表刷新失败。请点击刷新。 ${readableError(error)}`, true);
   }
 }
@@ -732,7 +761,9 @@ async function renderSession(session, event) {
   }
 }
 
-function confirmation(action, id) {
+const confirmationCalendars = new WeakMap();
+
+function confirmation(action, id, calendar = null, booking = null) {
   const messages = {
     'archive': ['删除这台仪器？', '仪器将下架，尚未开始的预约会取消。历史记录会保留。'],
     'delete-student': ['永久删除这名学生？', '登录账号和注册资料会删除，尚未开始的预约会取消。现有预约记录去掉账号关联后保留。'],
@@ -740,8 +771,12 @@ function confirmation(action, id) {
   };
   const [title, message] = messages[action];
   const dialog = document.createElement('dialog');
+  if (calendar) confirmationCalendars.set(dialog, calendar);
+  const bookingDetails = booking
+    ? `<p>${escape(instruments.find(item => item.id === booking.instrument_id)?.name || '预约')}`
+      + `<br>${dateLabel(booking.starts_at)} 至 ${dateLabel(booking.ends_at)}</p>` : '';
   dialog.setAttribute('aria-label', title);
-  dialog.innerHTML = `<h2>${title}</h2><p>${message}</p>
+  dialog.innerHTML = `<h2>${title}</h2>${bookingDetails}<p>${message}</p>
     <div class="actions"><button type="button" data-close autofocus>返回</button>
     ${button('确认', action + '!confirm', id, 'danger')}</div><p class="error" role="alert" hidden></p>`;
   dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
@@ -761,7 +796,22 @@ document.addEventListener('click', async event => {
     document.querySelector('#auth-heading').focus();
     return;
   }
-  if (['archive', 'delete-student', 'cancel-booking'].includes(action)) {
+  if (['edit-booking', 'cancel-booking'].includes(action)) {
+    const calendar = calendars.get(target.form);
+    const week = calendar?.week;
+    const booking = calendar
+      ? week?.times?.find(time => time.booking?.id === id)?.booking
+      : bookings.find(item => item.id === id);
+    if (!canManageBooking(booking) || (action === 'edit-booking' && !booking.student_id)) return;
+    const returnTo = calendar ? { kind: 'schedule', instrument: week.instrument, day: calendar.day } : null;
+    if (action === 'cancel-booking') confirmation(action, id, returnTo, booking);
+    else {
+      editor = { kind: 'booking', id, booking, returnTo, day: returnTo?.day };
+      renderEditor(true);
+    }
+    return;
+  }
+  if (['archive', 'delete-student'].includes(action)) {
     confirmation(action, id);
     return;
   }
@@ -776,14 +826,14 @@ document.addEventListener('click', async event => {
     return;
   }
   if (action === 'close-editor') {
-    editor = null;
-    renderEditor();
+    editor = editor?.returnTo || null;
+    renderEditor(Boolean(editor));
     return;
   }
-  if (['instrument', 'permission', 'new-booking', 'edit-booking', 'schedule'].includes(action)) {
+  if (['instrument', 'permission', 'new-booking', 'schedule'].includes(action)) {
     const isNewBooking = action === 'new-booking';
     editor = {
-      kind: isNewBooking || action === 'edit-booking' ? 'booking' : action,
+      kind: isNewBooking ? 'booking' : action,
       id: isNewBooking ? '' : id,
       instrument: isNewBooking || action === 'schedule' ? id : '',
     };
@@ -810,7 +860,7 @@ document.addEventListener('click', async event => {
       const [method, args, message] = calls[action];
       await rpc(method, args);
       dialog.close();
-      await afterSave(message);
+      await afterSave(message, confirmationCalendars.get(dialog));
     }
   } catch (error) {
     if (dialog?.open) {
@@ -898,7 +948,9 @@ app.addEventListener('submit', async event => {
           filter = 'upcoming';
         }
       }
-      await afterSave({ instrument: '仪器已保存。', permission: '预约权限已更新。', booking: '预约已保存。' }[kind]);
+      const returnTo = kind === 'booking' && editor.returnTo
+        ? { kind: 'schedule', instrument: values.instrument, day: values.start.slice(0, 10) } : null;
+      await afterSave({ instrument: '仪器已保存。', permission: '预约权限已更新。', booking: '预约已保存。' }[kind], returnTo);
     }
   } catch (error) {
     if (form.isConnected) {
