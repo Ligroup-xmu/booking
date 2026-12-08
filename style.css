@@ -430,3 +430,9 @@ body:has(.auth-layout) .brand { color: #142f5a; }
 @media (max-width: 560px) {
   .hour-booking-actions button { min-height: 42px; }
 }
+
+.hour-locked {
+  color: #653d23;
+  font-size: .75rem;
+  font-weight: 650;
+}

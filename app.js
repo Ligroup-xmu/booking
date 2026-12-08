@@ -261,10 +261,14 @@ function canManageBooking(booking, now = Date.now()) {
   return admin() || (booking.student_id === profile?.id && Date.parse(booking.starts_at) > now);
 }
 
-function bookingActions(booking, className = 'actions') {
-  return `<div class="${className}">
-    ${booking.student_id ? button('修改', 'edit-booking', booking.id) : ''}
-    ${button('取消预约', 'cancel-booking', booking.id, 'danger')}
+function isRunningBooking(booking, now) {
+  return Boolean(booking && !booking.cancelled_at && Date.parse(booking.starts_at) <= now && Date.parse(booking.ends_at) > now);
+}
+
+function bookingActions(booking, className = 'actions', hour = '') {
+  return `<div class="${className}"${hour ? ` data-segment-hour="${hour}"` : ''}>
+    ${booking.student_id ? button(hour ? '修改本时段' : '修改', 'edit-booking', booking.id) : ''}
+    ${button(hour ? '取消本时段' : '取消预约', 'cancel-booking', booking.id, 'danger')}
   </div>`;
 }
 
@@ -275,15 +279,20 @@ function bookingView() {
     if (filter === 'past') return !item.cancelled_at && Date.parse(item.ends_at) <= now;
     return !item.cancelled_at && Date.parse(item.ends_at) > now;
   });
+  const localNow = localInput(now);
+  const nextHour = hourBoundary(localNow.slice(0, 10), Number(localNow.slice(11, 13)) + 1);
   const rows = selected.map(item => {
     const machine = instruments.find(row => row.id === item.instrument_id);
     const student = students.find(row => row.id === item.student_id);
     const canChange = canManageBooking(item, now);
+    const hasRemainingHours = machine && !machine.archived_at && isRunningBooking(item, now)
+      && localInput(item.ends_at, true) > nextHour + ':00';
     return `<article class="card list-row">
       <div><h3>${escape(machine?.name || '已删除的仪器')}${machine?.archived_at ? '（已下架）' : ''}</h3>
       ${admin() ? `<p>${escape(student ? `${student.full_name} · ${student.student_number}` : '已删除的学生')}</p>` : ''}
       <p class="subtle">${dateLabel(item.starts_at)} 至 ${dateLabel(item.ends_at)}</p></div>
       ${canChange ? bookingActions(item) : ''}
+      ${hasRemainingHours ? `<div class="actions">${button('管理剩余时段', 'manage-booking-hours', machine.id)}</div>` : ''}
     </article>`;
   }).join('');
   return `<div class="section-head">
@@ -355,7 +364,7 @@ function renderEditor(focus = false) {
     const selected = editor.instrument || booking?.instrument_id || '';
     const ownerId = booking?.student_id || profile.id;
     const machines = activeInstruments().filter(item => item.status === 'available' && canBook(ownerId, item.id));
-    title = booking ? '修改预约' : '预约仪器';
+    title = editor.segment ? '修改本时段' : booking ? '修改预约' : '预约仪器';
     if (editing) {
       content = `<label class="full">仪器 *<select name="instrument" required>
         ${options([['', '请选择仪器'], ...machines.map(item => {
@@ -364,12 +373,13 @@ function renderEditor(focus = false) {
         })], selected)}
       </select></label>
       <div class="full-field" data-instrument-details hidden></div>
+      ${editor.segment ? `<p class="subtle full-field">要改期的时段为 ${editor.segment.start.replace('T', ' ')} 至 ${editor.segment.end.replace('T', ' ')}。请选择新的预约时间。</p>` : ''}
       ${calendarMarkup(true)}
       <fieldset class="booking-times full-field">
         <legend>确认预约时间</legend>
         <div class="booking-time-fields">
-          <label>开始时间 *<input name="start" type="datetime-local" min="1900-01-01T00:00" max="9998-12-31T23:59" required value="${booking ? localInput(booking.starts_at) : ''}"></label>
-          <label>结束时间 *<input name="end" type="datetime-local" min="1900-01-01T00:00" max="9998-12-31T23:59" required value="${booking ? localInput(booking.ends_at) : ''}"></label>
+          <label>开始时间 *<input name="start" type="datetime-local" min="1900-01-01T00:00" max="9998-12-31T23:59" required value="${editor.segment?.start.slice(0, 16) ?? (booking ? localInput(booking.starts_at) : '')}"></label>
+          <label>结束时间 *<input name="end" type="datetime-local" min="1900-01-01T00:00" max="9998-12-31T23:59" required value="${editor.segment?.end.slice(0, 16) ?? (booking ? localInput(booking.ends_at) : '')}"></label>
         </div>
         <p class="subtle" data-selection role="status">可点选上方时段，也可直接输入时间。</p>
       </fieldset>`;
@@ -389,7 +399,7 @@ function renderEditor(focus = false) {
   if (focus) container.querySelector('h2').focus();
   const form = container.querySelector('form');
   if (['schedule', 'booking'].includes(editor.kind)) {
-    initializeCalendar(form, editor.instrument, editor.booking, editor.day);
+    initializeCalendar(form, editor.instrument, editor.booking, editor.day, editor.segment);
   }
 }
 
@@ -444,9 +454,9 @@ function hourBoundary(day, hour) {
   return hour === 24 ? `${shiftDay(day, 1)}T00:00` : `${day}T${hourLabel(hour)}`;
 }
 
-function initializeCalendar(form, instrument, original, initialDay) {
+function initializeCalendar(form, instrument, original, initialDay, segment) {
   const day = initialDay || form.elements.start?.value.slice(0, 10) || localInput(Date.now()).slice(0, 10);
-  calendars.set(form, { day, instrument, original, week: null, anchor: null, slots: [], suppressClick: false });
+  calendars.set(form, { day, instrument, original, segment, week: null, anchor: null, slots: [], suppressClick: false });
   loadCalendar(form);
   renderSelection(form);
 }
@@ -555,7 +565,8 @@ function renderHours(form) {
   const { day, week } = state;
   const grid = form.querySelector('[data-hours]');
   const focused = grid.contains(document.activeElement) ? document.activeElement.dataset.hour : undefined;
-  const now = localInput(Date.now());
+  const nowTimestamp = Date.now();
+  const now = localInput(nowTimestamp);
   const editable = form.dataset.form === 'booking';
   const startInput = form.elements.start?.value;
   const endInput = form.elements.end?.value;
@@ -563,7 +574,8 @@ function renderHours(form) {
     const start = hourBoundary(day, hour);
     const end = hourBoundary(day, hour + 1);
     const reservations = week.times?.filter(time => time.start < end + ':00' && time.end > start + ':00') || [];
-    const selectable = editable && Boolean(week.times) && start > now && reservations.every(time => time.isOriginal);
+    const selectable = editable && Boolean(week.times) && start > now && reservations.every(time =>
+      time.isOriginal && (!state.segment || start + ':00' >= state.segment.start && end + ':00' <= state.segment.end));
     const selected = selectable && start >= startInput && end <= endInput;
     return { hour, start, end, reservations, selectable, selected };
   });
@@ -575,9 +587,18 @@ function renderHours(form) {
     const rangeMarkup = `<span class="hour-range">${range}</span>`;
     const reservations = slot.reservations.map(time => {
       const firstSlot = slot.hour === 0 || time.start >= slot.start + ':00';
-      const canAct = firstSlot && !time.isOriginal && canManageBooking(time.booking);
-      return calendarReservationMarkup(time, slot) +
-        (canAct ? bookingActions(time.booking, 'hour-booking-actions') : '');
+      let actions = '';
+      if (!time.isOriginal) {
+        if (isRunningBooking(time.booking, nowTimestamp)) {
+          if (slot.start > now) actions = bookingActions(time.booking, 'hour-booking-actions', slot.start);
+          else if (slot.end > now) actions = '<small class="hour-locked">本小时已开始</small>';
+        } else if (firstSlot && canManageBooking(time.booking, nowTimestamp)) {
+          actions = bookingActions(time.booking, 'hour-booking-actions');
+        }
+      }
+      const originalSlot = time.isOriginal && (!state.segment ||
+        slot.start + ':00' < state.segment.end && slot.end + ':00' > state.segment.start);
+      return calendarReservationMarkup({ ...time, isOriginal: originalSlot }, slot) + actions;
     }).join('');
     if (slot.selectable) return `<button type="button" class="${className}" data-calendar="hour" data-hour="${slot.hour}"
       aria-pressed="${slot.selected}" ${busy ? '' : `aria-label="${range}，可预约"`}>${rangeMarkup}${reservations}</button>`;
@@ -761,20 +782,22 @@ async function renderSession(session, event) {
   }
 }
 
-const confirmationCalendars = new WeakMap();
+const confirmationContexts = new WeakMap();
 
-function confirmation(action, id, calendar = null, booking = null) {
+function confirmation(action, id, calendar = null, booking = null, segment = null) {
   const messages = {
     'archive': ['删除这台仪器？', '仪器将下架，尚未开始的预约会取消。历史记录会保留。'],
     'delete-student': ['永久删除这名学生？', '登录账号和注册资料会删除，尚未开始的预约会取消。现有预约记录去掉账号关联后保留。'],
     'cancel-booking': ['取消这条预约？', '取消后，这个时段会重新开放。'],
+    'cancel-booking-hour': ['取消这个时段？', '其他已预约的时段会保留。'],
   };
   const [title, message] = messages[action];
   const dialog = document.createElement('dialog');
-  if (calendar) confirmationCalendars.set(dialog, calendar);
+  if (calendar) confirmationContexts.set(dialog, { calendar, booking, segment });
+  const start = segment?.start.replace('T', ' ') ?? (booking && dateLabel(booking.starts_at));
+  const end = segment?.end.replace('T', ' ') ?? (booking && dateLabel(booking.ends_at));
   const bookingDetails = booking
-    ? `<p>${escape(instruments.find(item => item.id === booking.instrument_id)?.name || '预约')}`
-      + `<br>${dateLabel(booking.starts_at)} 至 ${dateLabel(booking.ends_at)}</p>` : '';
+    ? `<p>${escape(instruments.find(item => item.id === booking.instrument_id)?.name || '预约')}<br>${start} 至 ${end}</p>` : '';
   dialog.setAttribute('aria-label', title);
   dialog.innerHTML = `<h2>${title}</h2>${bookingDetails}<p>${message}</p>
     <div class="actions"><button type="button" data-close autofocus>返回</button>
@@ -799,14 +822,28 @@ document.addEventListener('click', async event => {
   if (['edit-booking', 'cancel-booking'].includes(action)) {
     const calendar = calendars.get(target.form);
     const week = calendar?.week;
-    const booking = calendar
-      ? week?.times?.find(time => time.booking?.id === id)?.booking
-      : bookings.find(item => item.id === id);
-    if (!canManageBooking(booking) || (action === 'edit-booking' && !booking.student_id)) return;
+    const time = week?.times?.find(entry => entry.booking?.id === id);
+    const booking = calendar ? time?.booking : bookings.find(item => item.id === id);
+    const hour = target.closest('[data-segment-hour]')?.dataset.segmentHour;
+    const slot = hour && calendar?.slots.find(item => item.start === hour);
+    let segment = null;
+    if (hour) {
+      const now = Date.now();
+      if (!slot || !isRunningBooking(booking, now) || hour <= localInput(now)) {
+        if (calendar) renderHours(target.form);
+        return;
+      }
+      segment = { hour, start: hour + ':00', end: time.end < slot.end + ':00' ? time.end : slot.end + ':00' };
+    } else if (!canManageBooking(booking)) {
+      if (calendar) renderHours(target.form);
+      return;
+    }
+    if (action === 'edit-booking' && !booking.student_id) return;
     const returnTo = calendar ? { kind: 'schedule', instrument: week.instrument, day: calendar.day } : null;
-    if (action === 'cancel-booking') confirmation(action, id, returnTo, booking);
-    else {
-      editor = { kind: 'booking', id, booking, returnTo, day: returnTo?.day };
+    if (action === 'cancel-booking') {
+      confirmation(segment ? 'cancel-booking-hour' : action, id, returnTo, booking, segment);
+    } else {
+      editor = { kind: 'booking', id, booking, segment, returnTo, day: returnTo?.day };
       renderEditor(true);
     }
     return;
@@ -828,6 +865,11 @@ document.addEventListener('click', async event => {
   if (action === 'close-editor') {
     editor = editor?.returnTo || null;
     renderEditor(Boolean(editor));
+    return;
+  }
+  if (action === 'manage-booking-hours') {
+    editor = { kind: 'schedule', instrument: id };
+    renderEditor(true);
     return;
   }
   if (['instrument', 'permission', 'new-booking', 'schedule'].includes(action)) {
@@ -852,15 +894,22 @@ document.addEventListener('click', async event => {
       editor = null;
       await refresh();
     } else {
+      const context = confirmationContexts.get(dialog);
       const calls = {
         'archive!confirm': ['lab_archive_instrument', { p_instrument: id }, '仪器已删除。'],
         'delete-student!confirm': ['lab_delete_student', { p_student: id }, '学生账号已删除。'],
         'cancel-booking!confirm': ['lab_cancel_booking', { p_booking: id }, '预约已取消。'],
       };
-      const [method, args, message] = calls[action];
-      await rpc(method, args);
-      dialog.close();
-      await afterSave(message, confirmationCalendars.get(dialog));
+      if (action === 'cancel-booking-hour!confirm') {
+        await updateBookingHour(context.booking, context.segment);
+        dialog.close();
+        await afterSave('所选时段已取消。', context.calendar);
+      } else {
+        const [method, args, message] = calls[action];
+        await rpc(method, args);
+        dialog.close();
+        await afterSave(message, context?.calendar);
+      }
     }
   } catch (error) {
     if (dialog?.open) {
@@ -891,6 +940,19 @@ app.addEventListener('change', event => {
   loadCalendar(form);
   renderSelection(form);
 });
+
+function updateBookingHour(booking, segment, target = {}) {
+  return rpc('lab_update_booking_hour', {
+    p_booking: booking.id,
+    p_hour: segment.hour,
+    p_expected_instrument: booking.instrument_id,
+    p_expected_start: booking.starts_at,
+    p_expected_end: booking.ends_at,
+    p_target_instrument: target.instrument ?? null,
+    p_target_start: target.start ?? null,
+    p_target_end: target.end ?? null,
+  });
+}
 
 app.addEventListener('submit', async event => {
   event.preventDefault();
@@ -940,9 +1002,12 @@ app.addEventListener('submit', async event => {
         await rpc('lab_set_permission', { p_student: editor.id, p_instrument: values.instrument, p_allow: values.allow === 'yes' });
       } else {
         if (values.end <= values.start) throw new Error('结束时间须晚于开始时间。');
-        await rpc('lab_save_booking', {
-          p_booking: editor.id || null, p_instrument: values.instrument, p_start: values.start, p_end: values.end,
-        });
+        if (editor.segment) await updateBookingHour(editor.booking, editor.segment, values);
+        else {
+          await rpc('lab_save_booking', {
+            p_booking: editor.id || null, p_instrument: values.instrument, p_start: values.start, p_end: values.end,
+          });
+        }
         if (!editor.id) {
           tab = 'bookings';
           filter = 'upcoming';
